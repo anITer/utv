@@ -14,6 +14,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.telephony.TelephonyManager;
 import android.text.TextUtils;
@@ -74,6 +75,11 @@ public class DataReportManager {
     public static final String PLATFORM_ANDROID = "Android";
     public static final String DEFAULT_CHANNEL = IptvSettings.DEFAULT_APP_CHANNEL;
     public static final long CHANNEL_REPORT_INTERVAL_MS = 10 * 60 * 1000L;
+    /** 单次结算最大合理时长（24 小时），超过则视为时钟异常跳变并丢弃 */
+    public static final long MAX_SINGLE_SETTLE_DURATION_MS = 24L * 60L * 60L * 1000L;
+    /** 本地持久化单条频道累计最大合理时长（7 天），用于过滤老版本升级残留的异常记录 */
+    public static final long MAX_PERSISTED_RECORD_DURATION_MS = 7L * 24L * 60L * 60L * 1000L;
+    private static final long NO_ACTIVE_START_MS = -1L;
 
     private static final int CONNECT_TIMEOUT_MS = 8000;
     private static final int READ_TIMEOUT_MS = 10000;
@@ -107,7 +113,7 @@ public class DataReportManager {
     private final Map<String, SessionChannelEntry> currentSessionChannels = new LinkedHashMap<>();
     @Nullable
     private String activeChannelKey;
-    private long activeChannelStartMs = 0L;
+    private long activeChannelStartMs = NO_ACTIVE_START_MS;
 
     private final Runnable periodicChannelReportRunnable = new Runnable() {
         @Override
@@ -115,13 +121,31 @@ public class DataReportManager {
             if (!periodicChannelReportScheduled.get()) {
                 return;
             }
-            flushSessionChannelsToPendingQueue(System.currentTimeMillis(), true);
             reportWatchedChannelsAsync(null);
             if (periodicChannelReportScheduled.get()) {
                 mainHandler.postDelayed(this, Math.max(1000L, channelReportIntervalMs));
             }
         }
     };
+
+    private static long monotonicNowMs() {
+        return SystemClock.elapsedRealtime();
+    }
+
+    static long sanitizeDurationDeltaMs(long nowMs, long startMs) {
+        if (startMs < 0L) {
+            return 0L;
+        }
+        long delta = nowMs - startMs;
+        if (delta <= 0L) {
+            return 0L;
+        }
+        if (delta > MAX_SINGLE_SETTLE_DURATION_MS) {
+            Log.w(TAG, "Discarding anomalous playback duration delta: " + delta + "ms");
+            return 0L;
+        }
+        return delta;
+    }
 
     public interface ReportCallback {
         void onSuccess(@NonNull ReportResponse response);
@@ -338,6 +362,13 @@ public class DataReportManager {
             }
             if (durSec <= 0L && durMs > 0L) {
                 durSec = computeDurationSec(durMs);
+            }
+            if (durMs < 0L || durSec < 0L
+                    || durMs > MAX_PERSISTED_RECORD_DURATION_MS
+                    || durSec > MAX_PERSISTED_RECORD_DURATION_MS / 1000L) {
+                Log.w(TAG, "Discarding persisted anomalous channel record: channel=" + name
+                        + ", duration_sec=" + durSec + ", duration_ms=" + durMs);
+                return null;
             }
             int count = obj.optInt("watch_count", 1);
             return new ChannelWatchRecord(name, num, url, group, isp, res, durMs, durSec, count);
@@ -697,6 +728,7 @@ public class DataReportManager {
             if (!orphanRecords.isEmpty()) {
                 List<ChannelWatchRecord> merged = mergeChannelWatchRecords(getPendingWatchedChannels(), orphanRecords);
                 settings.setPendingReportChannelsJson(ChannelWatchRecord.toJsonArrayString(merged));
+                settings.setPendingChannelReportId(generateReportId());
             }
             settings.setActiveSessionChannelsJson(null);
         }
@@ -903,20 +935,20 @@ public class DataReportManager {
      * 记录频道开始播放或切台事件（自动结算上一频道观看时长并持久化到本地，同时确保 10 分钟定时上报任务运行）
      */
     public synchronized void onChannelPlaybackStarted(@Nullable IptvChannel channel) {
-        onChannelPlaybackStarted(channel, System.currentTimeMillis());
+        onChannelPlaybackStarted(channel, monotonicNowMs());
     }
 
     public synchronized void onChannelPlaybackStarted(@Nullable IptvChannel channel, long nowMs) {
         settleActiveChannelDurationLocked(nowMs);
         if (channel == null) {
             activeChannelKey = null;
-            activeChannelStartMs = 0L;
+            activeChannelStartMs = NO_ACTIVE_START_MS;
             return;
         }
         String key = resolveChannelKey(channel);
         if (TextUtils.isEmpty(key)) {
             activeChannelKey = null;
-            activeChannelStartMs = 0L;
+            activeChannelStartMs = NO_ACTIVE_START_MS;
             return;
         }
         SessionChannelEntry entry = currentSessionChannels.get(key);
@@ -959,7 +991,7 @@ public class DataReportManager {
      * 当播放暂停或退到后台时结算当前频道已播放时长并持久化到本地
      */
     public synchronized void onChannelPlaybackPaused() {
-        onChannelPlaybackPaused(System.currentTimeMillis());
+        onChannelPlaybackPaused(monotonicNowMs());
     }
 
     public synchronized void onChannelPlaybackPaused(long nowMs) {
@@ -971,7 +1003,7 @@ public class DataReportManager {
      * 当从后台恢复继续播放同一频道时恢复计时
      */
     public synchronized void onChannelPlaybackResumed(@Nullable IptvChannel channel) {
-        onChannelPlaybackResumed(channel, System.currentTimeMillis());
+        onChannelPlaybackResumed(channel, monotonicNowMs());
     }
 
     public synchronized void onChannelPlaybackResumed(@Nullable IptvChannel channel, long nowMs) {
@@ -981,7 +1013,7 @@ public class DataReportManager {
         }
         String key = resolveChannelKey(channel);
         if (!TextUtils.isEmpty(key) && key.equals(activeChannelKey) && currentSessionChannels.containsKey(key)) {
-            if (activeChannelStartMs <= 0L) {
+            if (activeChannelStartMs < 0L) {
                 activeChannelStartMs = nowMs;
             }
             return;
@@ -993,6 +1025,12 @@ public class DataReportManager {
      * 直接累加指定频道的观看时长（毫秒）
      */
     public synchronized void recordChannelWatchDuration(@NonNull IptvChannel channel, long durationMs) {
+        if (durationMs <= 0L || durationMs > MAX_SINGLE_SETTLE_DURATION_MS) {
+            if (durationMs > MAX_SINGLE_SETTLE_DURATION_MS) {
+                Log.w(TAG, "Discarding anomalous recorded watch duration: " + durationMs + "ms");
+            }
+            return;
+        }
         String key = resolveChannelKey(channel);
         if (TextUtils.isEmpty(key)) {
             return;
@@ -1011,8 +1049,8 @@ public class DataReportManager {
             currentSessionChannels.put(key, entry);
         }
         entry.watchCount++;
-        entry.durationMs += Math.max(0L, durationMs);
-        snapshotActiveSessionToPrefsLocked(System.currentTimeMillis());
+        entry.durationMs += durationMs;
+        snapshotActiveSessionToPrefsLocked(monotonicNowMs());
     }
 
     /**
@@ -1040,14 +1078,14 @@ public class DataReportManager {
     /**
      * 将当前播放会话累计的频道及时长结算并归档到本地待上报队列 (pending_report_channels)
      *
-     * @param nowMs                  结算时间戳
+     * @param nowMs                  单调时钟结算时间戳 (SystemClock.elapsedRealtime)
      * @param keepActiveChannelAlive 若为 true（如 10 分钟定时上报），当前正在播放的频道从 nowMs 重新开始下一周期计时；
      *                               若为 false（如 App 退出），清空当前正在播放的频道状态
      */
     @NonNull
     public synchronized List<ChannelWatchRecord> flushSessionChannelsToPendingQueue(long nowMs,
                                                                                     boolean keepActiveChannelAlive) {
-        boolean wasActivelyPlaying = !TextUtils.isEmpty(activeChannelKey) && activeChannelStartMs > 0L;
+        boolean wasActivelyPlaying = !TextUtils.isEmpty(activeChannelKey) && activeChannelStartMs >= 0L;
         SessionChannelEntry activeEntrySnapshot = null;
         if (wasActivelyPlaying && keepActiveChannelAlive) {
             SessionChannelEntry cur = currentSessionChannels.get(activeChannelKey);
@@ -1060,13 +1098,15 @@ public class DataReportManager {
 
         List<ChannelWatchRecord> existingPending = getPendingWatchedChannels();
         if (!currentSessionChannels.isEmpty()) {
-            List<ChannelWatchRecord> sessionRecords = buildCurrentSessionRecordsLocked(nowMs);
-            List<ChannelWatchRecord> merged = mergeChannelWatchRecords(existingPending, sessionRecords);
-            settings.setPendingReportChannelsJson(ChannelWatchRecord.toJsonArrayString(merged));
-            // 归档新频道数据后生成新的待上报流水号，确保本批次完整上报
-            settings.setPendingChannelReportId(generateReportId());
+            List<ChannelWatchRecord> sessionRecords = buildNonEmptySessionRecordsLocked(nowMs);
+            if (!sessionRecords.isEmpty()) {
+                List<ChannelWatchRecord> merged = mergeChannelWatchRecords(existingPending, sessionRecords);
+                settings.setPendingReportChannelsJson(ChannelWatchRecord.toJsonArrayString(merged));
+                // 归档新频道数据后生成新的待上报流水号，确保本批次完整上报
+                settings.setPendingChannelReportId(generateReportId());
+                existingPending = merged;
+            }
             currentSessionChannels.clear();
-            existingPending = merged;
         }
 
         if (keepActiveChannelAlive && activeEntrySnapshot != null) {
@@ -1076,7 +1116,7 @@ public class DataReportManager {
             snapshotActiveSessionToPrefsLocked(nowMs);
         } else {
             activeChannelKey = null;
-            activeChannelStartMs = 0L;
+            activeChannelStartMs = NO_ACTIVE_START_MS;
             settings.setActiveSessionChannelsJson(null);
         }
 
@@ -1088,7 +1128,7 @@ public class DataReportManager {
      */
     @NonNull
     public synchronized List<ChannelWatchRecord> getCurrentSessionWatchedChannels() {
-        return buildCurrentSessionRecordsLocked(System.currentTimeMillis());
+        return buildCurrentSessionRecordsLocked(monotonicNowMs());
     }
 
     /**
@@ -1099,13 +1139,23 @@ public class DataReportManager {
         return ChannelWatchRecord.parseListFromJson(settings.getPendingReportChannelsJson());
     }
 
+    /**
+     * 获取当前正在发送（或上次中断待幂等重试）的频道观看时长列表
+     */
+    @NonNull
+    public synchronized List<ChannelWatchRecord> getInflightWatchedChannels() {
+        return ChannelWatchRecord.parseListFromJson(settings.getInflightReportChannelsJson());
+    }
+
     public synchronized void clearSessionAndPendingWatchedChannels() {
         currentSessionChannels.clear();
         activeChannelKey = null;
-        activeChannelStartMs = 0L;
+        activeChannelStartMs = NO_ACTIVE_START_MS;
         settings.setActiveSessionChannelsJson(null);
         settings.setPendingReportChannelsJson(null);
         settings.setPendingChannelReportId(null);
+        settings.setInflightReportChannelsJson(null);
+        settings.setInflightChannelReportId(null);
     }
 
     @NonNull
@@ -1119,13 +1169,13 @@ public class DataReportManager {
     }
 
     private void settleActiveChannelDurationLocked(long nowMs) {
-        if (!TextUtils.isEmpty(activeChannelKey) && activeChannelStartMs > 0L) {
+        if (!TextUtils.isEmpty(activeChannelKey) && activeChannelStartMs >= 0L) {
             SessionChannelEntry entry = currentSessionChannels.get(activeChannelKey);
             if (entry != null) {
-                long delta = Math.max(0L, nowMs - activeChannelStartMs);
+                long delta = sanitizeDurationDeltaMs(nowMs, activeChannelStartMs);
                 entry.durationMs += delta;
             }
-            activeChannelStartMs = 0L;
+            activeChannelStartMs = NO_ACTIVE_START_MS;
         }
     }
 
@@ -1134,16 +1184,28 @@ public class DataReportManager {
         List<ChannelWatchRecord> list = new ArrayList<>(currentSessionChannels.size());
         for (Map.Entry<String, SessionChannelEntry> e : currentSessionChannels.entrySet()) {
             long extraMs = 0L;
-            if (e.getKey().equals(activeChannelKey) && activeChannelStartMs > 0L) {
-                extraMs = Math.max(0L, nowMs - activeChannelStartMs);
+            if (e.getKey().equals(activeChannelKey) && activeChannelStartMs >= 0L) {
+                extraMs = sanitizeDurationDeltaMs(nowMs, activeChannelStartMs);
             }
             list.add(e.getValue().toRecord(extraMs));
         }
         return list;
     }
 
+    @NonNull
+    private List<ChannelWatchRecord> buildNonEmptySessionRecordsLocked(long nowMs) {
+        List<ChannelWatchRecord> all = buildCurrentSessionRecordsLocked(nowMs);
+        List<ChannelWatchRecord> valid = new ArrayList<>(all.size());
+        for (ChannelWatchRecord rec : all) {
+            if (rec != null && (rec.durationMs > 0L || rec.durationSec > 0L)) {
+                valid.add(rec);
+            }
+        }
+        return valid;
+    }
+
     private void snapshotActiveSessionToPrefsLocked(long nowMs) {
-        List<ChannelWatchRecord> current = buildCurrentSessionRecordsLocked(nowMs);
+        List<ChannelWatchRecord> current = buildNonEmptySessionRecordsLocked(nowMs);
         settings.setActiveSessionChannelsJson(ChannelWatchRecord.toJsonArrayString(current));
     }
 
@@ -1590,9 +1652,9 @@ public class DataReportManager {
             reportDeviceProfileInitAsync(null);
         }
         // 若本地存在上次退出未完成网络发送的待上报频道列表，启动时自动补报至 /api/v1/channel
-        if (!getPendingWatchedChannels().isEmpty()
+        if ((!getPendingWatchedChannels().isEmpty() || !getInflightWatchedChannels().isEmpty())
                 && (!isRobolectricRuntime() || !CHANNEL_REPORT_API_URL.equals(this.channelReportEndpointUrl))) {
-            reportWatchedChannelsAsync(null);
+            reportWatchedChannelsAsyncInternal(null, false);
         }
     }
 
@@ -1604,7 +1666,7 @@ public class DataReportManager {
      * 4. 重置启动会话标记。
      */
     public synchronized void onAppExit() {
-        onAppExit(System.currentTimeMillis());
+        onAppExit(monotonicNowMs());
     }
 
     public synchronized void onAppExit(long exitTimestampMs) {
@@ -1612,18 +1674,69 @@ public class DataReportManager {
         List<ChannelWatchRecord> pending = flushSessionChannelsToPendingQueue(exitTimestampMs, false);
         startupReportTriggeredInSession.set(false);
         startupReportSucceeded = false;
-        if (!pending.isEmpty()
+        if ((!pending.isEmpty() || !getInflightWatchedChannels().isEmpty())
                 && (!isRobolectricRuntime() || !CHANNEL_REPORT_API_URL.equals(this.channelReportEndpointUrl))) {
-            reportWatchedChannelsAsync(null);
+            reportWatchedChannelsAsyncInternal(null, false);
         }
+    }
+
+    /**
+     * 原子化冻结一个待发送批次至 inflight 存储，使其与并发到达的新 pending 数据彻底隔离：
+     * - 若已有未完成确认的 inflight 批次，复用原 report_id 继续幂等重试；
+     * - 否则将当前 pending 队列原子转移至 inflight 并清空 pending。
+     */
+    @Nullable
+    public synchronized ChannelReportPayload prepareInflightChannelReportPayload(long timestampMs) {
+        List<ChannelWatchRecord> inflight = getInflightWatchedChannels();
+        if (!inflight.isEmpty()) {
+            String inflightId = settings.getInflightChannelReportId();
+            if (TextUtils.isEmpty(inflightId)) {
+                inflightId = generateReportId();
+                settings.setInflightChannelReportId(inflightId);
+            }
+            return new ChannelReportPayload(
+                    inflightId,
+                    REPORT_TYPE_CHANNEL_WATCH,
+                    timestampMs,
+                    settings.getUserId(),
+                    getOrCreateDeviceId(),
+                    AppUpdateManager.getCurrentVersionName(appContext),
+                    inflight
+            );
+        }
+
+        List<ChannelWatchRecord> pending = getPendingWatchedChannels();
+        if (pending.isEmpty()) {
+            return null;
+        }
+        String reportId = getOrCreatePendingChannelReportId();
+        settings.setInflightChannelReportId(reportId);
+        settings.setInflightReportChannelsJson(ChannelWatchRecord.toJsonArrayString(pending));
+        settings.setPendingChannelReportId(null);
+        settings.setPendingReportChannelsJson(null);
+        return new ChannelReportPayload(
+                reportId,
+                REPORT_TYPE_CHANNEL_WATCH,
+                timestampMs,
+                settings.getUserId(),
+                getOrCreateDeviceId(),
+                AppUpdateManager.getCurrentVersionName(appContext),
+                pending
+        );
     }
 
     /**
      * 异步将当前累计及待上报的频道列表上报至服务端 POST /api/v1/channel
      */
     public void reportWatchedChannelsAsync(@Nullable ReportCallback callback) {
-        flushSessionChannelsToPendingQueue(System.currentTimeMillis(), true);
-        if (getPendingWatchedChannels().isEmpty()) {
+        reportWatchedChannelsAsyncInternal(callback, true);
+    }
+
+    private void reportWatchedChannelsAsyncInternal(@Nullable ReportCallback callback, boolean flushCurrentSession) {
+        if (flushCurrentSession) {
+            flushSessionChannelsToPendingQueue(monotonicNowMs(), true);
+        }
+        if (getPendingWatchedChannels().isEmpty() && getInflightWatchedChannels().isEmpty()) {
             return;
         }
         if (!channelReportingInProgress.compareAndSet(false, true)) {
@@ -1631,15 +1744,18 @@ public class DataReportManager {
         }
         final String targetUrl = this.channelReportEndpointUrl;
         executor.execute(() -> {
-            String reportId = getOrCreatePendingChannelReportId();
+            String reportId = "";
+            boolean succeeded = false;
             try {
-                ChannelReportPayload payload = buildChannelReportPayload(reportId, System.currentTimeMillis());
+                ChannelReportPayload payload = prepareInflightChannelReportPayload(System.currentTimeMillis());
                 if (payload == null || payload.channels.isEmpty()) {
                     return;
                 }
+                reportId = payload.reportId;
                 ReportResponse response = sendChannelReportWithRetry(
                         targetUrl, payload, DEFAULT_MAX_ATTEMPTS, DEFAULT_RETRY_DELAY_MS);
                 if (response != null && response.isSuccess()) {
+                    succeeded = true;
                     if (callback != null) {
                         mainHandler.post(() -> callback.onSuccess(response));
                     }
@@ -1648,18 +1764,24 @@ public class DataReportManager {
                     String msg = response != null && !TextUtils.isEmpty(response.message)
                             ? response.message
                             : "Channel report request failed";
+                    final String failedId = reportId;
                     if (callback != null) {
-                        mainHandler.post(() -> callback.onFailure(reportId, status, msg));
+                        mainHandler.post(() -> callback.onFailure(failedId, status, msg));
                     }
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "Async channel report failed (report_id=" + reportId + "): " + t.getMessage());
+                final String failedId = reportId;
                 if (callback != null) {
                     String err = t.getMessage() != null ? t.getMessage() : "Unknown error";
-                    mainHandler.post(() -> callback.onFailure(reportId, -1, err));
+                    mainHandler.post(() -> callback.onFailure(failedId, -1, err));
                 }
             } finally {
                 channelReportingInProgress.set(false);
+            }
+            // 若本次上报期间又有新的 pending 批次产生，立即续发，不遗漏也不重复
+            if (succeeded && (!getPendingWatchedChannels().isEmpty() || !getInflightWatchedChannels().isEmpty())) {
+                reportWatchedChannelsAsyncInternal(null, false);
             }
         });
     }
@@ -1686,8 +1808,13 @@ public class DataReportManager {
                 lastResp = executeChannelHttpPost(targetUrl, payload);
                 if (lastResp != null && lastResp.isSuccess()) {
                     synchronized (this) {
+                        String currentInflightId = settings.getInflightChannelReportId();
+                        if (payload.reportId.equals(currentInflightId)) {
+                            settings.setInflightChannelReportId(null);
+                            settings.setInflightReportChannelsJson(null);
+                        }
                         String currentPendingId = settings.getPendingChannelReportId();
-                        if (TextUtils.isEmpty(currentPendingId) || payload.reportId.equals(currentPendingId)) {
+                        if (payload.reportId.equals(currentPendingId)) {
                             settings.setPendingChannelReportId(null);
                             settings.setPendingReportChannelsJson(null);
                         }
@@ -1707,8 +1834,13 @@ public class DataReportManager {
                         && lastResp.httpStatusCode != HttpURLConnection.HTTP_CLIENT_TIMEOUT
                         && lastResp.httpStatusCode != 429) {
                     synchronized (this) {
+                        if (payload.reportId.equals(settings.getInflightChannelReportId())) {
+                            settings.setInflightChannelReportId(null);
+                            settings.setInflightReportChannelsJson(null);
+                        }
                         if (payload.reportId.equals(settings.getPendingChannelReportId())) {
                             settings.setPendingChannelReportId(null);
+                            settings.setPendingReportChannelsJson(null);
                         }
                     }
                     break;

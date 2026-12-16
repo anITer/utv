@@ -61,6 +61,8 @@ public class IptvSettings {
     private static final String KEY_PENDING_CHANNEL_REPORT_ID = "pending_channel_report_id";
     private static final String KEY_LAST_SUCCESS_CHANNEL_REPORT_ID = "last_success_channel_report_id";
     private static final String KEY_PENDING_REPORT_CHANNELS = "pending_report_channels";
+    private static final String KEY_INFLIGHT_CHANNEL_REPORT_ID = "inflight_channel_report_id";
+    private static final String KEY_INFLIGHT_REPORT_CHANNELS = "inflight_report_channels";
     private static final String KEY_ACTIVE_SESSION_CHANNELS = "active_session_channels";
 
     public static final String DEFAULT_APP_CHANNEL = "landing_page_a";
@@ -496,6 +498,30 @@ public class IptvSettings {
             prefs.edit().remove(KEY_PENDING_REPORT_CHANNELS).apply();
         } else {
             prefs.edit().putString(KEY_PENDING_REPORT_CHANNELS, channelsJson.trim()).apply();
+        }
+    }
+
+    public String getInflightChannelReportId() {
+        return prefs.getString(KEY_INFLIGHT_CHANNEL_REPORT_ID, "");
+    }
+
+    public void setInflightChannelReportId(String reportId) {
+        if (TextUtils.isEmpty(reportId)) {
+            prefs.edit().remove(KEY_INFLIGHT_CHANNEL_REPORT_ID).apply();
+        } else {
+            prefs.edit().putString(KEY_INFLIGHT_CHANNEL_REPORT_ID, reportId.trim()).apply();
+        }
+    }
+
+    public String getInflightReportChannelsJson() {
+        return prefs.getString(KEY_INFLIGHT_REPORT_CHANNELS, "");
+    }
+
+    public void setInflightReportChannelsJson(String channelsJson) {
+        if (TextUtils.isEmpty(channelsJson)) {
+            prefs.edit().remove(KEY_INFLIGHT_REPORT_CHANNELS).apply();
+        } else {
+            prefs.edit().putString(KEY_INFLIGHT_REPORT_CHANNELS, channelsJson.trim()).apply();
         }
     }
 

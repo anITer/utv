@@ -1105,6 +1105,54 @@ public class StartupSmokeTest {
                     assertEquals("req_ch_001", chJson.getString("report_id"));
                     assertEquals("channel_watch", chJson.getString("report_type"));
                     assertEquals(2, chJson.getJSONArray("channels").length());
+
+                    // 7. Verify monotonic 0ms start, anomalous clock jump rejection, persisted record filter, and inflight isolation
+                    manager.clearSessionAndPendingWatchedChannels();
+                    // 7a. Start at monotonic 0L (cold boot elapsedRealtime) -> 45s playback must be tracked accurately
+                    manager.onChannelPlaybackStarted(ch1, 0L);
+                    manager.flushSessionChannelsToPendingQueue(45_000L, false);
+                    java.util.List<com.bjunicom.iptv.report.DataReportManager.ChannelWatchRecord> zeroStartPending =
+                            manager.getPendingWatchedChannels();
+                    assertEquals(1, zeroStartPending.size());
+                    assertEquals(45L, zeroStartPending.get(0).durationSec);
+
+                    // 7b. Anomalous >24h jump (e.g., 1970 -> 2026 NTP sync) must be discarded rather than polluting duration
+                    manager.clearSessionAndPendingWatchedChannels();
+                    manager.onChannelPlaybackStarted(ch1, 39_000L);
+                    manager.flushSessionChannelsToPendingQueue(1_794_000_000_000L, false);
+                    assertTrue(manager.getPendingWatchedChannels().isEmpty());
+
+                    // 7c. Legacy persisted anomalous record (>7 days) must be filtered out on parse
+                    String corruptedJson = "[{\"channel_name\":\"CCTV-2\",\"channel_number\":2,\"duration_sec\":1793950591,\"duration_ms\":1793950579079,\"watch_count\":1}]";
+                    assertTrue(com.bjunicom.iptv.report.DataReportManager.ChannelWatchRecord
+                            .parseListFromJson(corruptedJson).isEmpty());
+
+                    // 7d. In-flight isolation: concurrent flush while batch 1 is in-flight must not duplicate batch 1 or lose batch 2
+                    manager.clearSessionAndPendingWatchedChannels();
+                    manager.onChannelPlaybackStarted(ch1, 10_000L);
+                    manager.flushSessionChannelsToPendingQueue(70_000L, true); // batch 1: ch1=60s
+                    com.bjunicom.iptv.report.DataReportManager.ChannelReportPayload inflightBatch1 =
+                            manager.prepareInflightChannelReportPayload(1761463920000L);
+                    assertNotNull(inflightBatch1);
+                    assertEquals(1, inflightBatch1.channels.size());
+                    assertEquals(60L, inflightBatch1.channels.get(0).durationSec);
+                    assertTrue(manager.getPendingWatchedChannels().isEmpty());
+
+                    // Concurrent flush during HTTP flight produces batch 2 in pending
+                    manager.onChannelPlaybackStarted(ch2, 100_000L); // ch1 +30s
+                    manager.flushSessionChannelsToPendingQueue(120_000L, false); // ch2 +20s
+                    java.util.List<com.bjunicom.iptv.report.DataReportManager.ChannelWatchRecord> batch2Pending =
+                            manager.getPendingWatchedChannels();
+                    assertEquals(2, batch2Pending.size());
+                    assertEquals(30L, batch2Pending.get(0).durationSec);
+                    assertEquals(20L, batch2Pending.get(1).durationSec);
+                    // Inflight still holds batch 1 with original report_id until acknowledged
+                    com.bjunicom.iptv.report.DataReportManager.ChannelReportPayload retryBatch1 =
+                            manager.prepareInflightChannelReportPayload(1761463925000L);
+                    assertNotNull(retryBatch1);
+                    assertEquals(inflightBatch1.reportId, retryBatch1.reportId);
+                    assertEquals(60L, retryBatch1.channels.get(0).durationSec);
+
                     manager.clearSessionAndPendingWatchedChannels();
                 } finally {
                     manager.setReportEndpointUrl(originalUrl);

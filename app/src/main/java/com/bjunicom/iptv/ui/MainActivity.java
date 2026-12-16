@@ -912,7 +912,9 @@ public class MainActivity extends AppCompatActivity {
             } else {
                 tvOsdTrackInfo.setText("连接失败 (请按遥控器[菜单]检查 udpxy/内置组播代理设置，或按[绿键]打开「组播动态扫描」)");
             }
-            showHudTemporarily();
+            if (drawerPanel.getVisibility() != View.VISIBLE) {
+                showHudTemporarily();
+            }
             return true;
         });
     }
@@ -2411,6 +2413,7 @@ public class MainActivity extends AppCompatActivity {
     public void pausePlaybackByUser() {
         isPlaybackPaused = true;
         isCatchingUpPlayback = false;
+        DataReportManager.getInstance(this).onChannelPlaybackPaused();
         mainHandler.removeCallbacks(catchUpTickRunnable);
         hideCatchupSpeedBadge();
         if (hudOverlay != null && hudOverlay.getVisibility() == View.VISIBLE) {
@@ -2433,6 +2436,7 @@ public class MainActivity extends AppCompatActivity {
     public void resumePlaybackByUser() {
         isPlaybackPaused = false;
         isCatchingUpPlayback = true;
+        DataReportManager.getInstance(this).onChannelPlaybackResumed(currentChannel);
         if (hudOverlay != null && hudOverlay.getVisibility() == View.VISIBLE) {
             hudOverlay.setVisibility(View.GONE);
             updateHudButtonsVisualState();
@@ -2760,7 +2764,9 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         AppUpdateManager.getInstance(this).attachActivity(this);
         DataReportManager.getInstance(this).reportDeviceProfileInitOnStartup();
-        DataReportManager.getInstance(this).onChannelPlaybackResumed(currentChannel);
+        if (!isPlaybackPaused) {
+            DataReportManager.getInstance(this).onChannelPlaybackResumed(currentChannel);
+        }
         if (categoryAdapter != null) {
             categoryAdapter.setCategories(repository.getCategoryGroups());
         }
