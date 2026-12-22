@@ -24,7 +24,7 @@ import org.robolectric.shadows.ShadowLog;
 import org.robolectric.shadows.ShadowSurfaceView;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 33, application = IptvApplication.class)
+@Config(sdk = 21, application = IptvApplication.class)
 public class StartupSmokeTest {
 
     @org.junit.Before

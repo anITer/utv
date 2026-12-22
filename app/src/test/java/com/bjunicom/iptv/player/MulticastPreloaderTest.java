@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 33, application = Application.class)
+@Config(sdk = 21, application = Application.class)
 public class MulticastPreloaderTest {
     private static final String ACTIVE = "239.3.1.1:8008";
     private static final String NEIGHBOUR = "239.3.1.2:8009";

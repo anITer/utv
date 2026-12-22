@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 33, application = Application.class)
+@Config(sdk = 21, application = Application.class)
 public class IjkVideoViewRecoveryTest {
     private static final String FIRST = "http://192.168.2.1:8012/rtp/239.3.1.129:8008";
     private static final String SECOND = "http://192.168.2.1:8012/rtp/239.3.1.130:8009";

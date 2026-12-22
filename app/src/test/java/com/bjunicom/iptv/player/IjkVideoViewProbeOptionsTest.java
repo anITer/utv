@@ -32,7 +32,7 @@ import tv.danmaku.ijk.media.player.IjkMediaPlayer;
 import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 33, application = Application.class,
+@Config(sdk = 21, application = Application.class,
         shadows = IjkVideoViewProbeOptionsTest.ShadowIjk.class)
 public class IjkVideoViewProbeOptionsTest {
     @Test public void nativeOptionsAreAppliedOnCreationRecoveryAndReuse() throws Exception {

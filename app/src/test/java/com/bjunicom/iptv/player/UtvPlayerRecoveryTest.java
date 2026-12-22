@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 33, application = Application.class)
+@Config(sdk = 21, application = Application.class)
 public class UtvPlayerRecoveryTest {
     @Test public void oldExoTimelineCannotDeliverPreparedOrDecoderFailureToNewRequest() throws Exception {
         UTVPlayer player = new UTVPlayer(RuntimeEnvironment.getApplication());

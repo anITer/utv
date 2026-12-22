@@ -7,6 +7,7 @@ import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkRequest;
+import android.os.Build;
 import android.util.Log;
 
 import com.bjunicom.iptv.network.LocalMulticastProxyServer;
@@ -60,8 +61,11 @@ public class IptvApplication extends Application {
         connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         if (connectivityManager != null) {
             try {
-                connectivityManager.registerNetworkCallback(
-                        new NetworkRequest.Builder().clearCapabilities().build(), networkCallback);
+                NetworkRequest.Builder requestBuilder = new NetworkRequest.Builder();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    requestBuilder.clearCapabilities();
+                }
+                connectivityManager.registerNetworkCallback(requestBuilder.build(), networkCallback);
             } catch (RuntimeException error) {
                 Log.w(TAG, "Cannot observe network changes", error);
             }

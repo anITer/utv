@@ -32,7 +32,7 @@ import java.util.Arrays;
 import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 33, application = Application.class)
+@Config(sdk = 21, application = Application.class)
 public class PlaybackPolicyTest {
     @Test public void networkFailuresAreNotConfusedWithUnsupportedFormatsOrAudioDecoders() {
         assertEquals(PlaybackFailure.NETWORK, PlaybackFailure.fromLegacy(1, -110));

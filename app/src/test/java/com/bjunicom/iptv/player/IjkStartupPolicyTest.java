@@ -16,7 +16,7 @@ import tv.danmaku.ijk.media.player.IjkMediaMeta;
 import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 33, application = Application.class)
+@Config(sdk = 21, application = Application.class)
 public class IjkStartupPolicyTest {
     @Test public void directAndProxiedMulticastAllowAFullGopAndOneLargerProbe() {
         for (String url : new String[]{"rtp://239.3.1.129:8008", "udp://@239.3.1.129:8008",
